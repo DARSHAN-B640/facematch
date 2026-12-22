@@ -1,0 +1,5 @@
+# Optional full dlib/face_recognition stack (used in Docker / Linux / Python <=3.12 with CMake)
+dlib==19.24.2
+face-recognition==1.3.0
+scikit-learn==1.4.0
+

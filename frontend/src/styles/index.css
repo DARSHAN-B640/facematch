@@ -1,0 +1,96 @@
+@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-obsidian: #09090b;
+  --bg-velvet: #111114;
+  --bg-graphite: #18181d;
+  --accent-champagne: #f5c478;
+  --accent-amber: #eab35c;
+  --text-alabaster: #fafafa;
+  --text-ash: #a1a1aa;
+  --text-pewter: #71717a;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-warm: rgba(245, 196, 120, 0.28);
+  --font-display: 'Instrument Serif', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg-obsidian);
+  color: var(--text-alabaster);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-tech {
+  font-family: var(--font-mono);
+}
+
+.studio-ambient {
+  background-image:
+    radial-gradient(ellipse 70% 50% at 50% -10%, rgba(245, 196, 120, 0.11), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 90% 15%, rgba(255, 255, 255, 0.03), transparent 60%);
+}
+
+.studio-card {
+  background: linear-gradient(180deg, rgba(24, 24, 29, 0.85) 0%, rgba(17, 17, 20, 0.95) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 20px 50px -25px rgba(0, 0, 0, 0.8);
+}
+
+.mirror {
+  transform: scaleX(-1);
+}
+
+.button-primary {
+  background: linear-gradient(135deg, #f8d493 0%, #eab35c 55%, #d99b3c 100%);
+  color: #09090b;
+  font-weight: 700;
+  padding: 0.75rem 1.5rem;
+  border-radius: 9999px;
+  transition: all 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.45) inset,
+    0 10px 30px -10px rgba(245, 196, 120, 0.55);
+}
+
+.button-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.05);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.55) inset,
+    0 14px 36px -10px rgba(245, 196, 120, 0.7);
+}
+
+.button-primary:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.button-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.button-ghost {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #fafafa;
+  border-radius: 9999px;
+  transition: all 0.2s ease;
+}
+
+.button-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(245, 196, 120, 0.35);
+}
