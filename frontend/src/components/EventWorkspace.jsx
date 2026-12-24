@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FolderPlus,
   Images,
+  ImageOff,
   MapPin,
   Pencil,
   QrCode,
@@ -41,7 +42,7 @@ const STATUS_BADGE = {
 };
 
 export default function EventWorkspace({ adminToken, event, onBack, onUnauthorized, onEventChanged }) {
-  const [activeTab, setActiveTab] = useState('drive'); // drive | manual | faces | scan
+  const [activeTab, setActiveTab] = useState('drive'); // drive | manual | faces | noface | scan
   const [driveUrl, setDriveUrl] = useState('');
   const [submittingDrive, setSubmittingDrive] = useState(false);
   const [driveMessage, setDriveMessage] = useState(null);
@@ -51,34 +52,44 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
     total_folders: 0,
     total_images: 0,
     total_faces: 0,
+    total_no_face: 0,
     processing_queue: 0,
   });
   const [faces, setFaces] = useState([]);
+  const [noFacePhotos, setNoFacePhotos] = useState([]);
+  const [noFaceTotal, setNoFaceTotal] = useState(0);
   const [editingFaceId, setEditingFaceId] = useState(null);
   const [editLabel, setEditLabel] = useState('');
   const [deletingFaceId, setDeletingFaceId] = useState(null);
+  const [deletingNoFaceId, setDeletingNoFaceId] = useState(null);
+  const [filteringNoFace, setFilteringNoFace] = useState(false);
+  const [filterNoFaceNotice, setFilterNoFaceNotice] = useState(null);
   const [showShareModal, setShowShareModal] = useState(false);
 
   const fetchEventData = useCallback(async () => {
     if (!adminToken || !event?.id) return;
     try {
       const qs = `?event_id=${encodeURIComponent(event.id)}`;
-      const [foldersRes, facesRes] = await Promise.all([
+      const [foldersRes, facesRes, noFaceRes] = await Promise.all([
         fetch(apiUrl(`/api/admin/folders${qs}`), {
           headers: { Authorization: `Bearer ${adminToken}` },
         }),
         fetch(apiUrl(`/api/admin/faces${qs}`), {
           headers: { Authorization: `Bearer ${adminToken}` },
         }),
+        fetch(apiUrl(`/api/admin/no-face-photos${qs}`), {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
       ]);
 
-      if (foldersRes.status === 401 || facesRes.status === 401) {
+      if (foldersRes.status === 401 || facesRes.status === 401 || noFaceRes.status === 401) {
         onUnauthorized?.();
         return;
       }
 
       const foldersData = await parseJsonResponse(foldersRes);
       const facesData = await parseJsonResponse(facesRes);
+      const noFaceData = await parseJsonResponse(noFaceRes);
 
       setFolders(foldersData.folders || []);
       setStats(
@@ -86,10 +97,13 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
           total_folders: 0,
           total_images: 0,
           total_faces: 0,
+          total_no_face: 0,
           processing_queue: 0,
         }
       );
       setFaces(facesData.faces || []);
+      setNoFacePhotos(noFaceData.photos || []);
+      setNoFaceTotal(noFaceData.total ?? (noFaceData.photos || []).length);
     } catch (err) {
       console.error('Failed loading event workspace data:', err);
     }
@@ -223,6 +237,51 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
     }
   };
 
+  const handleDeleteNoFacePhoto = async (photoId) => {
+    if (deletingNoFaceId === photoId) return;
+    setDeletingNoFaceId(photoId);
+    try {
+      const resp = await fetch(apiUrl(`/api/admin/no-face-photos/${photoId}`), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      await parseJsonResponse(resp);
+      setNoFacePhotos((prev) => prev.filter((p) => p.id !== photoId));
+      setNoFaceTotal((prev) => Math.max(0, prev - 1));
+      fetchEventData();
+      onEventChanged?.();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setDeletingNoFaceId(null);
+    }
+  };
+
+  const handleFilterHumansOut = async () => {
+    if (filteringNoFace || !event?.id) return;
+    setFilteringNoFace(true);
+    setFilterNoFaceNotice(null);
+    try {
+      const resp = await fetch(
+        apiUrl(`/api/admin/no-face-photos/filter-humans?event_id=${encodeURIComponent(event.id)}`),
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
+      );
+      const data = await parseJsonResponse(resp);
+      setFilterNoFaceNotice(
+        `Scanned ${data.checked} photos — removed ${data.removed} with people/faces, kept ${data.remaining} pure decor.`
+      );
+      await fetchEventData();
+      onEventChanged?.();
+    } catch (err) {
+      setFilterNoFaceNotice(err.message || 'Failed filtering photos');
+    } finally {
+      setFilteringNoFace(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       {/* Event Workspace Header */}
@@ -274,7 +333,7 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
       </div>
 
       {/* Event KPI Strip */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
         <div className="studio-card rounded-2xl p-5">
           <div className="flex items-center justify-between">
             <span className="font-tech text-[10px] uppercase tracking-[0.16em] text-[#A1A1AA]">
@@ -297,7 +356,10 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
           </p>
         </div>
 
-        <div className="studio-card rounded-2xl p-5">
+        <div
+          onClick={() => setActiveTab('faces')}
+          className="studio-card cursor-pointer rounded-2xl p-5 transition hover:border-emerald-400/35"
+        >
           <div className="flex items-center justify-between">
             <span className="font-tech text-[10px] uppercase tracking-[0.16em] text-[#A1A1AA]">
               Indexed Faces
@@ -306,6 +368,22 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
           </div>
           <p className="font-editorial mt-2 text-4xl text-[#FAFAFA]">
             {stats.total_faces.toLocaleString()}
+          </p>
+        </div>
+
+        <div
+          onClick={() => setActiveTab('noface')}
+          className="studio-card cursor-pointer rounded-2xl p-5 transition hover:border-amber-400/35"
+          title="View decor, venue & scenic photos where no faces were detected"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-tech text-[10px] uppercase tracking-[0.16em] text-[#A1A1AA]">
+              No-Face / Decor
+            </span>
+            <ImageOff className="h-4 w-4 text-amber-300" />
+          </div>
+          <p className="font-editorial mt-2 text-4xl text-[#FAFAFA]">
+            {(stats.total_no_face ?? noFaceTotal).toLocaleString()}
           </p>
         </div>
 
@@ -359,6 +437,19 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
         >
           <UserCheck className="h-3.5 w-3.5" />
           Face Archive ({faces.length})
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('noface')}
+          className={`inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold transition ${
+            activeTab === 'noface'
+              ? 'bg-[#F5C478] text-[#09090B] shadow-lg shadow-[#F5C478]/20'
+              : 'border border-white/10 bg-white/[0.03] text-[#A1A1AA] hover:text-white'
+          }`}
+        >
+          <ImageOff className="h-3.5 w-3.5" />
+          No-Face / Decor ({noFaceTotal.toLocaleString()})
         </button>
 
         <button
@@ -433,6 +524,7 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
                     <th className="px-6 py-3.5">Creator Name</th>
                     <th className="px-6 py-3.5">Images</th>
                     <th className="px-6 py-3.5">Faces</th>
+                    <th className="px-6 py-3.5">No-Face</th>
                     <th className="px-6 py-3.5">Status</th>
                     <th className="px-6 py-3.5 text-right">Actions</th>
                   </tr>
@@ -440,7 +532,7 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
                 <tbody className="divide-y divide-white/[0.06]">
                   {!folders.length ? (
                     <tr>
-                      <td colSpan={7} className="px-6 py-10 text-center text-sm text-[#A1A1AA]">
+                      <td colSpan={8} className="px-6 py-10 text-center text-sm text-[#A1A1AA]">
                         No albums or portraits added to this event yet.
                       </td>
                     </tr>
@@ -494,6 +586,9 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
                         </td>
                         <td className="font-tech px-6 py-4 text-xs">
                           {folder.face_count.toLocaleString()}
+                        </td>
+                        <td className="font-tech px-6 py-4 text-xs text-amber-300">
+                          {(folder.no_face_count || 0).toLocaleString()}
                         </td>
                         <td className="px-6 py-4">
                           <span
@@ -717,6 +812,135 @@ export default function EventWorkspace({ adminToken, event, onBack, onUnauthoriz
                           </div>
                         )}
                       </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Option 3B: No-Face / Decor Photos */}
+      {activeTab === 'noface' && (
+        <div className="studio-card rounded-2xl p-6">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-editorial text-2xl text-[#FAFAFA]">
+                Decor &amp; No-Face Photographs
+              </h3>
+              <p className="mt-1 text-xs text-[#A1A1AA]">
+                Pure decor, stage, venue, food, and scenic frames — photos with people or faces
+                are filtered out automatically.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              {noFaceTotal > 0 && (
+                <button
+                  type="button"
+                  disabled={filteringNoFace}
+                  onClick={handleFilterHumansOut}
+                  className="button-ghost inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#F5C478] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${filteringNoFace ? 'animate-spin' : ''}`} />
+                  {filteringNoFace ? 'Filtering Humans...' : 'Filter Humans Out'}
+                </button>
+              )}
+              <span className="font-tech text-[11px] uppercase tracking-wider text-[#71717A]">
+                Showing {noFacePhotos.length} of {noFaceTotal.toLocaleString()}
+              </span>
+            </div>
+          </div>
+
+          {filterNoFaceNotice && (
+            <div className="mb-4 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+              {filterNoFaceNotice}
+            </div>
+          )}
+
+          {!noFacePhotos.length ? (
+            <p className="py-10 text-center text-sm text-[#A1A1AA]">
+              No decor / no-face photos recorded yet. Newly indexed or Full-Rebuild albums
+              automatically collect 0-face photos here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+              {noFacePhotos.map((photo) => (
+                <div
+                  key={photo.id}
+                  className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#09090B]"
+                >
+                  <div className="aspect-[4/3] w-full bg-[#111114]">
+                    {photo.preview_url ? (
+                      <img
+                        src={apiUrl(photo.preview_url)}
+                        alt={photo.image_filename}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-xs text-[#71717A]">
+                        No Preview
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2.5 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-[#FAFAFA]">
+                          {photo.image_filename}
+                        </p>
+                        <p className="font-tech text-[10px] uppercase tracking-wider text-amber-300/80">
+                          No Face / Decor
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-0.5">
+                        {photo.download_url && (
+                          <a
+                            href={apiUrl(photo.download_url)}
+                            download={photo.image_filename || 'decor-photo.jpg'}
+                            className="rounded-lg p-1.5 text-[#A1A1AA] hover:bg-white/[0.06] hover:text-emerald-300"
+                            title="Download full photo"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          disabled={deletingNoFaceId === photo.id}
+                          onClick={() => handleDeleteNoFacePhoto(photo.id)}
+                          className="rounded-lg p-1.5 text-[#A1A1AA] hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                          title="Remove from archive"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {photo.drive_location && (
+                      <div className="flex items-center justify-between gap-1.5 rounded-lg border border-white/[0.06] bg-[#111114] px-2.5 py-1.5 text-[11px] text-[#F5C478]">
+                        <span className="flex items-center gap-1 truncate">
+                          <MapPin className="h-3 w-3 shrink-0" />
+                          <span className="font-tech truncate text-[10px]">
+                            {photo.drive_location}
+                          </span>
+                        </span>
+                        {photo.image_url?.startsWith('http') && (
+                          <a
+                            href={photo.image_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="shrink-0 text-[#A1A1AA] hover:text-white"
+                            title="Open in Google Drive"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>

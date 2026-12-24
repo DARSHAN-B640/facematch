@@ -195,6 +195,14 @@ def _unique_zip_filename(raw_name: str, seen_names: set[str]) -> str:
     return candidate
 
 
+async def _find_media_doc(embedding_id: str) -> dict | None:
+    obj_id = to_object_id(embedding_id)
+    doc = await db_manager.db.face_embeddings.find_one({"_id": obj_id})
+    if doc:
+        return doc
+    return await db_manager.db.no_face_photos.find_one({"_id": obj_id})
+
+
 @router.post("/download-zip")
 async def download_media_zip(payload: ZipDownloadRequest) -> StreamingResponse:
     """Bundle verified signed photos into a fast ZIP archive using pooled keep-alive downloads."""
@@ -206,12 +214,19 @@ async def download_media_zip(payload: ZipDownloadRequest) -> StreamingResponse:
             seen_ids.add(item.embedding_id)
             unique_items.append(item)
 
-    # Batch-fetch all matched face docs in a single DB query
+    # Batch-fetch all matched face or decor photo docs in DB queries
     doc_ids = [to_object_id(item.embedding_id) for item in unique_items]
     docs_list = await db_manager.db.face_embeddings.find({"_id": {"$in": doc_ids}}).to_list(
         length=None
     )
     docs_by_id = {str(d["_id"]): d for d in docs_list}
+    missing_ids = [doc_id for doc_id, item in zip(doc_ids, unique_items) if item.embedding_id not in docs_by_id]
+    if missing_ids:
+        extra_docs = await db_manager.db.no_face_photos.find({"_id": {"$in": missing_ids}}).to_list(
+            length=None
+        )
+        for d in extra_docs:
+            docs_by_id[str(d["_id"])] = d
 
     sem = asyncio.Semaphore(24)
     limits = httpx.Limits(max_connections=32, max_keepalive_connections=24)
@@ -295,7 +310,7 @@ async def view_media(
 ) -> Response:
     """Serve local photos or redirect Drive previews to permanent CDN after verifying HMAC ticket."""
     verify_media_signature(embedding_id, exp, sig, for_download=False)
-    doc = await db_manager.db.face_embeddings.find_one({"_id": to_object_id(embedding_id)})
+    doc = await _find_media_doc(embedding_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
 
@@ -342,7 +357,7 @@ async def download_media(
         }
         return Response(content=raw_bytes, media_type=media_type, headers=headers)
 
-    doc = await db_manager.db.face_embeddings.find_one({"_id": to_object_id(embedding_id)})
+    doc = await _find_media_doc(embedding_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
 

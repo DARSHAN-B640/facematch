@@ -9,7 +9,7 @@ import shutil
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlencode, urlparse
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
@@ -33,7 +33,11 @@ from models.folder import (
 )
 from models.scan import MatchResult, ScanSubmitResponse
 from services.db import db_manager, to_object_id, utc_now
-from services.face_recognition import FaceMatcher, build_embedding_docs_from_bytes
+from services.face_recognition import (
+    FaceMatcher,
+    has_human_presence,
+    inspect_drive_image_bytes,
+)
 from services.google_drive import GoogleDriveService, extract_folder_id
 from services.liveness import verify_liveness
 from utils.embeddings import decode_base64_image, validate_and_load_image
@@ -470,11 +474,18 @@ async def list_events(_admin: dict = Depends(require_admin)) -> dict:
         ev_id = str(folder.get("event_id") or "")
         bucket = by_event.setdefault(
             ev_id,
-            {"sources_count": 0, "image_count": 0, "face_count": 0, "processing_queue": 0},
+            {
+                "sources_count": 0,
+                "image_count": 0,
+                "face_count": 0,
+                "no_face_count": 0,
+                "processing_queue": 0,
+            },
         )
         bucket["sources_count"] += 1
         bucket["image_count"] += int(folder.get("image_count", 0))
         bucket["face_count"] += int(folder.get("face_count", 0))
+        bucket["no_face_count"] += int(folder.get("no_face_count", 0))
         if folder.get("status") in ("pending", "indexing"):
             bucket["processing_queue"] += 1
 
@@ -482,6 +493,7 @@ async def list_events(_admin: dict = Depends(require_admin)) -> dict:
     deleted_events = []
     total_images = 0
     total_faces = 0
+    total_no_face = 0
     processing_queue = 0
     for ev in event_docs:
         eid = str(ev["_id"])
@@ -493,7 +505,14 @@ async def list_events(_admin: dict = Depends(require_admin)) -> dict:
                 {"$set": {"share_token": share_token}},
             )
         counts = by_event.get(
-            eid, {"sources_count": 0, "image_count": 0, "face_count": 0, "processing_queue": 0}
+            eid,
+            {
+                "sources_count": 0,
+                "image_count": 0,
+                "face_count": 0,
+                "no_face_count": 0,
+                "processing_queue": 0,
+            },
         )
         base_item = {
             "id": eid,
@@ -520,6 +539,7 @@ async def list_events(_admin: dict = Depends(require_admin)) -> dict:
         else:
             total_images += counts["image_count"]
             total_faces += counts["face_count"]
+            total_no_face += counts["no_face_count"]
             processing_queue += counts["processing_queue"]
             events.append(base_item)
 
@@ -530,6 +550,7 @@ async def list_events(_admin: dict = Depends(require_admin)) -> dict:
             "total_events": len(events),
             "total_images": total_images,
             "total_faces": total_faces,
+            "total_no_face": total_no_face,
             "processing_queue": processing_queue,
         },
     }
@@ -553,6 +574,7 @@ async def _permanently_purge_event(event_id: str) -> int:
 
     await db_manager.db.indexed_folders.delete_many({"event_id": event_id})
     faces_del = await db_manager.db.face_embeddings.delete_many({"event_id": event_id})
+    await db_manager.db.no_face_photos.delete_many({"event_id": event_id})
     if ev_del.deleted_count == 0 and not event_folders and faces_del.deleted_count == 0:
         return -1
     return faces_del.deleted_count
@@ -683,6 +705,9 @@ async def _run_drive_indexing_job(
             d["drive_file_id"] for d in existing_faces_docs if d.get("drive_file_id")
         } | scanned_file_ids
         total_faces = len(existing_faces_docs)
+        total_no_face = await db_manager.db.no_face_photos.count_documents(
+            {"folder_id": folder_doc_id}
+        )
 
         await db_manager.db.indexed_folders.update_one(
             {"_id": query_id},
@@ -692,6 +717,7 @@ async def _run_drive_indexing_job(
                     "drive_folder_name": drive_folder_name,
                     "subfolders_count": 1,
                     "face_count": total_faces,
+                    "no_face_count": total_no_face,
                 }
             },
         )
@@ -753,33 +779,59 @@ async def _run_drive_indexing_job(
                                 if img_file.folder_id
                                 else folder_info["folder_url"]
                             )
-                            docs = await asyncio.to_thread(
-                                build_embedding_docs_from_bytes,
+                            docs, is_pure_decor = await asyncio.to_thread(
+                                inspect_drive_image_bytes,
                                 image_bytes=raw_bytes,
                                 folder_id=folder_doc_id,
                                 image_url=img_file.web_view_link,
                                 image_filename=img_file.name,
-                                source_type="google_drive",
                                 drive_folder_name=img_file.folder_path or drive_folder_name,
                                 drive_folder_url=sub_url,
                                 drive_file_id=img_file.file_id,
                                 preview_lh3_url=img_file.preview_lh3_url,
-                                save_local_copy=False,
                                 event_id=event_id,
                             )
-                            return img_file.file_id, True, docs
+                            return img_file, True, docs, is_pure_decor
                         except Exception as exc:
                             logger.warning("Failed processing Drive image %s: %s", img_file.name, exc)
-                            return img_file.file_id, False, []
+                            return img_file, False, [], False
 
                 batch_results = await asyncio.gather(*(process_one(img) for img in batch))
-                docs_to_insert = [doc for _, _, docs in batch_results for doc in docs]
-                for file_id, ok, _ in batch_results:
-                    if ok and file_id:
-                        scanned_file_ids.add(file_id)
+                docs_to_insert = [doc for _, _, docs, _ in batch_results for doc in docs]
+                no_face_to_insert = []
+                batch_time = utc_now()
+                for img_file, ok, docs, is_pure_decor in batch_results:
+                    if ok and img_file.file_id:
+                        scanned_file_ids.add(img_file.file_id)
+                        if not docs and is_pure_decor:
+                            sub_url = (
+                                f"https://drive.google.com/drive/folders/{img_file.folder_id}"
+                                if img_file.folder_id
+                                else folder_info["folder_url"]
+                            )
+                            folder_display = img_file.folder_path or drive_folder_name
+                            no_face_to_insert.append(
+                                {
+                                    "folder_id": folder_doc_id,
+                                    "event_id": str(event_id) if event_id else None,
+                                    "source_type": "google_drive",
+                                    "image_url": img_file.web_view_link,
+                                    "image_filename": img_file.name,
+                                    "drive_file_id": img_file.file_id,
+                                    "drive_folder_name": folder_display,
+                                    "drive_folder_url": sub_url,
+                                    "drive_location": f"{folder_display} / {img_file.name}",
+                                    "preview_lh3_url": img_file.preview_lh3_url
+                                    or f"https://lh3.googleusercontent.com/d/{img_file.file_id}=s1200",
+                                    "indexed_at": batch_time,
+                                }
+                            )
                 if docs_to_insert:
                     await db_manager.db.face_embeddings.insert_many(docs_to_insert)
                     total_faces += len(docs_to_insert)
+                if no_face_to_insert:
+                    await db_manager.db.no_face_photos.insert_many(no_face_to_insert)
+                    total_no_face += len(no_face_to_insert)
 
                 processed_images += len(batch)
                 await db_manager.db.indexed_folders.update_one(
@@ -788,6 +840,7 @@ async def _run_drive_indexing_job(
                         "$set": {
                             "processed_images": processed_images,
                             "face_count": total_faces,
+                            "no_face_count": total_no_face,
                             "scanned_file_ids": list(scanned_file_ids),
                         }
                     },
@@ -802,6 +855,7 @@ async def _run_drive_indexing_job(
                     "image_count": total_images,
                     "processed_images": total_images,
                     "face_count": total_faces,
+                    "no_face_count": total_no_face,
                     "scanned_file_ids": list(scanned_file_ids),
                     "completed_at": now_complete,
                     "last_synced_at": now_complete,
@@ -865,14 +919,17 @@ async def list_folders(
     folders = []
     total_images = 0
     total_faces = 0
+    total_no_face = 0
     processing_queue = 0
 
     for doc in docs:
         img_count = int(doc.get("image_count", 0))
         face_count = int(doc.get("face_count", 0))
+        no_face_count = int(doc.get("no_face_count", 0))
         st = doc.get("status", "pending")
         total_images += img_count
         total_faces += face_count
+        total_no_face += no_face_count
         if st in ("pending", "indexing"):
             processing_queue += 1
 
@@ -888,6 +945,7 @@ async def list_folders(
                 "processed_images": int(doc.get("processed_images", img_count if st == "complete" else 0)),
                 "subfolders_count": int(doc.get("subfolders_count", 1)),
                 "face_count": face_count,
+                "no_face_count": no_face_count,
                 "auto_sync_minutes": int(doc.get("auto_sync_minutes") or 0),
                 "last_synced_at": doc.get("last_synced_at"),
                 "error_message": doc.get("error_message"),
@@ -901,6 +959,7 @@ async def list_folders(
             "total_folders": len(folders),
             "total_images": total_images,
             "total_faces": total_faces,
+            "total_no_face": total_no_face,
             "processing_queue": processing_queue,
         },
     }
@@ -919,6 +978,7 @@ async def delete_folder(folder_id: str, _admin: dict = Depends(require_admin)) -
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Folder not found")
 
     faces_del = await db_manager.db.face_embeddings.delete_many({"folder_id": folder_id})
+    await db_manager.db.no_face_photos.delete_many({"folder_id": folder_id})
     media_folder = get_settings().media_dir / str(folder_id)
     if media_folder.exists():
         shutil.rmtree(media_folder, ignore_errors=True)
@@ -951,6 +1011,7 @@ async def reindex_folder(
 
     if mode == "full":
         await db_manager.db.face_embeddings.delete_many({"folder_id": folder_id})
+        await db_manager.db.no_face_photos.delete_many({"folder_id": folder_id})
         await db_manager.db.indexed_folders.update_one(
             {"_id": query_id},
             {
@@ -959,6 +1020,7 @@ async def reindex_folder(
                     "image_count": 0,
                     "processed_images": 0,
                     "face_count": 0,
+                    "no_face_count": 0,
                     "scanned_file_ids": [],
                     "error_message": None,
                 }
@@ -1215,6 +1277,169 @@ async def list_faces(
             }
         )
     return {"faces": faces}
+
+
+@router.get("/no-face-photos")
+async def list_no_face_photos(
+    folder_id: Optional[str] = None,
+    event_id: Optional[str] = None,
+    _admin: dict = Depends(require_admin),
+) -> dict:
+    """List event photos where zero faces were detected (decor, venue, stage, food, scenic shots)."""
+    query: dict = {}
+    if folder_id:
+        query["folder_id"] = folder_id
+    if event_id:
+        query["event_id"] = event_id
+
+    total_count = await db_manager.db.no_face_photos.count_documents(query)
+    docs = (
+        await db_manager.db.no_face_photos.find(query)
+        .sort("indexed_at", -1)
+        .to_list(length=200)
+    )
+
+    photos = []
+    for doc in docs:
+        pid = str(doc["_id"])
+        photos.append(
+            {
+                "id": pid,
+                "folder_id": str(doc.get("folder_id", "")),
+                "source_type": doc.get("source_type", "google_drive"),
+                "image_url": doc.get("image_url", ""),
+                "image_filename": doc.get("image_filename", ""),
+                "preview_url": sign_media_path(pid, for_download=False),
+                "download_url": sign_media_path(pid, for_download=True),
+                "drive_location": doc.get("drive_location"),
+                "drive_folder_name": doc.get("drive_folder_name"),
+                "drive_folder_url": doc.get("drive_folder_url"),
+                "indexed_at": doc.get("indexed_at"),
+            }
+        )
+    return {"photos": photos, "total": total_count}
+
+
+async def purge_humans_from_no_face_collection(
+    event_id: Optional[str] = None, folder_id: Optional[str] = None
+) -> dict[str, int]:
+    """
+    Scan existing no_face_photos at higher resolution and remove any photo that
+    contains human faces, profiles, people, or hands so only pure decor stays.
+    """
+    query: dict = {}
+    if folder_id:
+        query["folder_id"] = folder_id
+    if event_id:
+        query["event_id"] = event_id
+
+    docs = await db_manager.db.no_face_photos.find(query).to_list(length=None)
+    if not docs:
+        return {"checked": 0, "removed": 0, "remaining": 0}
+
+    semaphore = asyncio.Semaphore(24)
+    limits = httpx.Limits(max_connections=32, max_keepalive_connections=24)
+
+    async def check_one(doc: dict, client: httpx.AsyncClient) -> tuple[Any, Optional[str], bool]:
+        async with semaphore:
+            raw_bytes: Optional[bytes] = None
+            media_path = doc.get("media_path")
+            if media_path and Path(media_path).is_file():
+                raw_bytes = Path(media_path).read_bytes()
+            else:
+                drive_file_id = doc.get("drive_file_id")
+                candidate_url = (
+                    f"https://lh3.googleusercontent.com/d/{drive_file_id}=s720"
+                    if drive_file_id
+                    else doc.get("preview_lh3_url")
+                )
+                if candidate_url:
+                    try:
+                        resp = await client.get(candidate_url)
+                        if resp.status_code == 200 and resp.content:
+                            raw_bytes = resp.content
+                    except Exception as exc:
+                        logger.debug(
+                            "Decor human-filter download failed for %s: %s",
+                            doc.get("image_filename"),
+                            exc,
+                        )
+
+            if not raw_bytes:
+                return doc["_id"], doc.get("folder_id"), False
+
+            try:
+                image_rgb = await asyncio.to_thread(validate_and_load_image, raw_bytes)
+                has_human = await asyncio.to_thread(has_human_presence, image_rgb)
+                return doc["_id"], doc.get("folder_id"), has_human
+            except Exception as exc:
+                logger.debug(
+                    "Decor human-filter decode failed for %s: %s",
+                    doc.get("image_filename"),
+                    exc,
+                )
+                return doc["_id"], doc.get("folder_id"), False
+
+    to_delete_ids: list[Any] = []
+    affected_folders: set[str] = set()
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, limits=limits) as client:
+        for start in range(0, len(docs), 120):
+            batch = docs[start : start + 120]
+            results = await asyncio.gather(*(check_one(doc, client) for doc in batch))
+            for doc_id, doc_folder_id, is_human in results:
+                if is_human:
+                    to_delete_ids.append(doc_id)
+                    if doc_folder_id:
+                        affected_folders.add(str(doc_folder_id))
+
+    if to_delete_ids:
+        for start in range(0, len(to_delete_ids), 500):
+            chunk = to_delete_ids[start : start + 500]
+            await db_manager.db.no_face_photos.delete_many({"_id": {"$in": chunk}})
+        for fid in affected_folders:
+            exact_count = await db_manager.db.no_face_photos.count_documents({"folder_id": fid})
+            await db_manager.db.indexed_folders.update_one(
+                {"_id": to_object_id(fid)},
+                {"$set": {"no_face_count": exact_count}},
+            )
+
+    removed = len(to_delete_ids)
+    return {"checked": len(docs), "removed": removed, "remaining": len(docs) - removed}
+
+
+@router.post("/no-face-photos/filter-humans")
+async def filter_humans_from_no_face_photos(
+    folder_id: Optional[str] = None,
+    event_id: Optional[str] = None,
+    _admin: dict = Depends(require_admin),
+) -> dict:
+    """Remove any human-containing images from the No-Face / Decor collection."""
+    result = await purge_humans_from_no_face_collection(
+        event_id=event_id, folder_id=folder_id
+    )
+    return {"success": True, **result}
+
+
+@router.delete("/no-face-photos/{photo_id}")
+async def delete_no_face_photo(
+    photo_id: str, _admin: dict = Depends(require_admin)
+) -> dict:
+    """Remove a decor / no-face photo record and decrement its parent folder no_face_count."""
+    query_id = to_object_id(photo_id)
+    doc = await db_manager.db.no_face_photos.find_one({"_id": query_id})
+    if not doc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="No-face photo not found"
+        )
+
+    await db_manager.db.no_face_photos.delete_one({"_id": query_id})
+    folder_id = doc.get("folder_id")
+    if folder_id:
+        await db_manager.db.indexed_folders.update_one(
+            {"_id": to_object_id(str(folder_id))},
+            {"$inc": {"no_face_count": -1}},
+        )
+    return {"success": True}
 
 
 @router.post("/scan", response_model=ScanSubmitResponse)

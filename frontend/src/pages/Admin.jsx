@@ -592,7 +592,7 @@ export default function Admin() {
                       </button>
                     </div>
 
-                    <div className="mt-5 grid grid-cols-3 gap-2 rounded-xl border border-white/[0.06] bg-[#09090B]/70 p-3 text-center">
+                    <div className="mt-5 grid grid-cols-4 gap-2 rounded-xl border border-white/[0.06] bg-[#09090B]/70 p-3 text-center">
                       <div>
                         <p className="font-tech text-[9px] uppercase tracking-wider text-[#71717A]">
                           Albums
@@ -615,6 +615,14 @@ export default function Admin() {
                         </p>
                         <p className="font-tech mt-0.5 text-sm font-semibold text-emerald-300">
                           {ev.face_count.toLocaleString()}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="font-tech text-[9px] uppercase tracking-wider text-[#71717A]">
+                          No-Face
+                        </p>
+                        <p className="font-tech mt-0.5 text-sm font-semibold text-amber-300">
+                          {(ev.no_face_count || 0).toLocaleString()}
                         </p>
                       </div>
                     </div>

@@ -363,6 +363,7 @@ class LocalSqliteDatabase:
         "events",
         "indexed_folders",
         "face_embeddings",
+        "no_face_photos",
         "scan_sessions",
         "admin_sessions",
         "audit_logs",
@@ -448,6 +449,10 @@ class LocalSqliteDatabase:
     @property
     def face_embeddings(self) -> LocalSqliteCollection:
         return LocalSqliteCollection(self, "face_embeddings")
+
+    @property
+    def no_face_photos(self) -> LocalSqliteCollection:
+        return LocalSqliteCollection(self, "no_face_photos")
 
     @property
     def scan_sessions(self) -> LocalSqliteCollection:

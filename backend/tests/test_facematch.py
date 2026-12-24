@@ -1098,6 +1098,255 @@ async def test_multi_frame_and_anchor_expansion_recall(tmp_path):
     assert "stranger.jpg" not in matched_names
 
 
+def test_no_face_decor_photos_tracked_and_listed(tmp_path, monkeypatch):
+    import time
+    from services.google_drive import DriveImageFile
+
+    monkeypatch.setenv("USE_LOCAL_DB", "true")
+    monkeypatch.setenv("LOCAL_DB_PATH", str(tmp_path / "no_face.json"))
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass")
+    monkeypatch.setenv("ADMIN_GOOGLE_OAUTH_ONLY", "false")
+    get_settings.cache_clear()
+
+    vec = [1.0 / np.sqrt(128.0)] * 128
+
+    sample_arr = _make_synthetic_face_image(seed=71)
+    buf = io.BytesIO()
+    Image.fromarray(sample_arr).save(buf, format="JPEG")
+    sample_bytes = buf.getvalue()
+
+    decor_arr = np.full((120, 120, 3), 240, dtype=np.uint8)
+    decor_buf = io.BytesIO()
+    Image.fromarray(decor_arr).save(decor_buf, format="JPEG")
+    decor_bytes = decor_buf.getvalue()
+
+    # Deterministic: bright blank decor image -> 0 faces; portrait image -> 1 face
+    def _fake_detect(img, thumb_size=(120, 120)):
+        if float(np.mean(img)) > 220.0:
+            return []
+        return [((10, 110, 110, 10), vec, "dGh1bWI=")]
+
+    monkeypatch.setattr("services.face_recognition.detect_faces_and_embeddings", _fake_detect)
+
+    async def _fake_folder_info(self, folder_id):
+        return {
+            "folder_name": "Decor Mix",
+            "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        }
+
+    async def _fake_list_images(self, folder_id, root_name="", on_progress=None):
+        return [
+            DriveImageFile(
+                file_id="p1",
+                name="guest1.jpg",
+                mime_type="image/jpeg",
+                web_view_link="https://drive.google.com/file/d/p1/view",
+                download_url="https://example.com/p1.jpg",
+            ),
+            DriveImageFile(
+                file_id="p2",
+                name="guest2.jpg",
+                mime_type="image/jpeg",
+                web_view_link="https://drive.google.com/file/d/p2/view",
+                download_url="https://example.com/p2.jpg",
+            ),
+            DriveImageFile(
+                file_id="decor1",
+                name="mandap_decor.jpg",
+                mime_type="image/jpeg",
+                web_view_link="https://drive.google.com/file/d/decor1/view",
+                download_url="https://example.com/decor1.jpg",
+            ),
+        ]
+
+    async def _fake_download(self, image_file, client=None, prefer_fast=False):
+        return decor_bytes if image_file.file_id == "decor1" else sample_bytes
+
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.get_folder_info", _fake_folder_info)
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.list_folder_images", _fake_list_images)
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.download_image_bytes", _fake_download)
+
+    with TestClient(app) as client:
+        token = client.post("/api/admin/authenticate", json={"password": "admin-pass"}).json()[
+            "session_token"
+        ]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        ev = client.post(
+            "/api/admin/events",
+            headers=headers,
+            json={"name": "Day 1", "event_date": "2026-12-23", "creator_name": "DSB"},
+        ).json()["event"]
+        ev_id = ev["id"]
+
+        idx_resp = client.post(
+            "/api/admin/index-folder",
+            headers=headers,
+            json={"drive_url": "https://drive.google.com/drive/folders/mix123", "event_id": ev_id},
+        )
+        assert idx_resp.status_code == 200
+        job_id = idx_resp.json()["job_id"]
+
+        folder_data = None
+        for _ in range(30):
+            fdata = client.get("/api/admin/folders", params={"event_id": ev_id}, headers=headers).json()
+            folder_data = next(f for f in fdata["folders"] if f["id"] == job_id)
+            if folder_data["status"] == "complete":
+                break
+            time.sleep(0.1)
+
+        assert folder_data is not None
+        assert folder_data["status"] == "complete"
+        assert folder_data["image_count"] == 3
+        assert folder_data["face_count"] == 2
+        assert folder_data["no_face_count"] == 1
+
+        nf = client.get("/api/admin/no-face-photos", params={"event_id": ev_id}, headers=headers).json()
+        assert nf["total"] == 1
+        assert len(nf["photos"]) == 1
+        assert nf["photos"][0]["image_filename"] == "mandap_decor.jpg"
+        assert "&sig=" in nf["photos"][0]["download_url"]
+
+        photo_id = nf["photos"][0]["id"]
+        assert client.delete(f"/api/admin/no-face-photos/{photo_id}", headers=headers).status_code == 200
+        nf_after = client.get("/api/admin/no-face-photos", params={"event_id": ev_id}, headers=headers).json()
+        assert nf_after["total"] == 0
+
+
+def test_no_face_filter_rejects_human_photos(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from services.db import db_manager, to_object_id, utc_now
+    from services.face_recognition import has_human_presence
+    from services.google_drive import DriveImageFile
+
+    monkeypatch.setenv("USE_LOCAL_DB", "true")
+    monkeypatch.setenv("LOCAL_DB_PATH", str(tmp_path / "filter_humans.json"))
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass")
+    monkeypatch.setenv("ADMIN_GOOGLE_OAUTH_ONLY", "false")
+    get_settings.cache_clear()
+
+    # Pure uniform decor image must not trigger human detection
+    pure_decor = np.full((180, 240, 3), 235, dtype=np.uint8)
+    assert has_human_presence(pure_decor) is False
+
+    # Synthetic bytes for a pure decor shot vs a partial-human (0 indexed faces) shot
+    decor_buf = io.BytesIO()
+    Image.fromarray(pure_decor).save(decor_buf, format="JPEG")
+    decor_bytes = decor_buf.getvalue()
+
+    human_arr = np.full((180, 240, 3), 40, dtype=np.uint8)
+    human_buf = io.BytesIO()
+    Image.fromarray(human_arr).save(human_buf, format="JPEG")
+    human_bytes = human_buf.getvalue()
+
+    # Neither photo yields primary indexed embeddings, but darker image triggers has_human_presence
+    monkeypatch.setattr("services.face_recognition.detect_faces_and_embeddings", lambda img, thumb_size=(120, 120): [])
+    monkeypatch.setattr("services.face_recognition.has_human_presence", lambda img: float(np.mean(img)) < 120.0)
+    monkeypatch.setattr("routes.admin.has_human_presence", lambda img: float(np.mean(img)) < 120.0)
+
+    async def _fake_folder_info(self, folder_id):
+        return {
+            "folder_name": "Decor Filter",
+            "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        }
+
+    async def _fake_list_images(self, folder_id, root_name="", on_progress=None):
+        return [
+            DriveImageFile(
+                file_id="decor_ok",
+                name="chandelier_stage.jpg",
+                mime_type="image/jpeg",
+                web_view_link="https://drive.google.com/file/d/decor_ok/view",
+                download_url="https://example.com/decor_ok.jpg",
+            ),
+            DriveImageFile(
+                file_id="human_hidden",
+                name="distant_guest.jpg",
+                mime_type="image/jpeg",
+                web_view_link="https://drive.google.com/file/d/human_hidden/view",
+                download_url="https://example.com/human_hidden.jpg",
+            ),
+        ]
+
+    async def _fake_download(self, image_file, client=None, prefer_fast=False):
+        return decor_bytes if image_file.file_id == "decor_ok" else human_bytes
+
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.get_folder_info", _fake_folder_info)
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.list_folder_images", _fake_list_images)
+    monkeypatch.setattr("services.google_drive.GoogleDriveService.download_image_bytes", _fake_download)
+
+    with TestClient(app) as client:
+        token = client.post("/api/admin/authenticate", json={"password": "admin-pass"}).json()[
+            "session_token"
+        ]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        ev = client.post(
+            "/api/admin/events",
+            headers=headers,
+            json={"name": "Decor Test", "event_date": "2026-12-23", "creator_name": "DSB"},
+        ).json()["event"]
+        ev_id = ev["id"]
+
+        job_id = client.post(
+            "/api/admin/index-folder",
+            headers=headers,
+            json={"drive_url": "https://drive.google.com/drive/folders/flt123", "event_id": ev_id},
+        ).json()["job_id"]
+
+        folder_data = None
+        for _ in range(30):
+            fdata = client.get("/api/admin/folders", params={"event_id": ev_id}, headers=headers).json()
+            folder_data = next(f for f in fdata["folders"] if f["id"] == job_id)
+            if folder_data["status"] == "complete":
+                break
+            time.sleep(0.1)
+
+        assert folder_data is not None
+        assert folder_data["status"] == "complete"
+        # Only chandelier_stage.jpg should enter no_face_photos; distant_guest.jpg must be excluded
+        assert folder_data["no_face_count"] == 1
+        nf = client.get("/api/admin/no-face-photos", params={"event_id": ev_id}, headers=headers).json()
+        assert nf["total"] == 1
+        assert nf["photos"][0]["image_filename"] == "chandelier_stage.jpg"
+
+        # Seed a legacy human photo directly via SQLite and verify /filter-humans cleans it out
+        legacy_human_path = tmp_path / "legacy_human.jpg"
+        legacy_human_path.write_bytes(human_bytes)
+        asyncio.run(
+            db_manager.db.no_face_photos.insert_one(
+                {
+                    "folder_id": job_id,
+                    "event_id": ev_id,
+                    "source_type": "google_drive",
+                    "image_url": "https://drive.google.com/file/d/leg/view",
+                    "image_filename": "legacy_guest.jpg",
+                    "drive_file_id": "leg123",
+                    "media_path": str(legacy_human_path),
+                    "indexed_at": utc_now(),
+                }
+            )
+        )
+        assert client.get("/api/admin/no-face-photos", params={"event_id": ev_id}, headers=headers).json()["total"] == 2
+
+        flt_resp = client.post(
+            "/api/admin/no-face-photos/filter-humans",
+            params={"event_id": ev_id},
+            headers=headers,
+        )
+        assert flt_resp.status_code == 200
+        flt_data = flt_resp.json()
+        assert flt_data["removed"] == 1
+        assert flt_data["remaining"] == 1
+
+        nf_cleaned = client.get("/api/admin/no-face-photos", params={"event_id": ev_id}, headers=headers).json()
+        assert nf_cleaned["total"] == 1
+        assert nf_cleaned["photos"][0]["image_filename"] == "chandelier_stage.jpg"
+
+
+
+
 
 
 

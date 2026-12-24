@@ -82,6 +82,104 @@ def _get_thread_haar_cascades() -> tuple[cv2.CascadeClassifier, cv2.CascadeClass
     return _thread_local.haar_default, _thread_local.haar_alt
 
 
+def _get_thread_human_detectors():
+    """Return thread-local multi-detector bundle to filter humans out of Decor / No-Face albums."""
+    if not hasattr(_thread_local, "human_detectors"):
+        settings = get_settings()
+        yunet_sensitive = None
+        if settings.yunet_model_path.exists():
+            yunet_sensitive = cv2.FaceDetectorYN.create(
+                str(settings.yunet_model_path), "", (320, 320), 0.35, 0.3, 5000
+            )
+        profile_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_profileface.xml"
+        )
+        alt2_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+        )
+        hog = cv2.HOGDescriptor()
+        hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+        _thread_local.human_detectors = (
+            yunet_sensitive,
+            profile_cascade,
+            alt2_cascade,
+            hog,
+        )
+    return _thread_local.human_detectors
+
+
+def has_human_presence(image_rgb: np.ndarray) -> bool:
+    """
+    Return True if any face, side profile, person silhouette, or partial human figure
+    is likely present, so No-Face / Decor galleries stay restricted to pure non-human photos.
+    """
+    if image_rgb is None or image_rgb.size == 0:
+        return False
+
+    h, w = image_rgb.shape[:2]
+    max_side = max(h, w)
+    if max_side < 720:
+        scale = 720.0 / float(max_side)
+        work_rgb = cv2.resize(
+            image_rgb,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    elif max_side > 960:
+        scale = 960.0 / float(max_side)
+        work_rgb = cv2.resize(
+            image_rgb,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        work_rgb = image_rgb
+
+    wh, ww = work_rgb.shape[:2]
+    bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+    yunet_sensitive, profile_cascade, alt2_cascade, hog = _get_thread_human_detectors()
+
+    # 1. Sensitive YuNet catch for small/angled/partially occluded faces (>= 0.58)
+    if yunet_sensitive is not None:
+        yunet_sensitive.setInputSize((ww, wh))
+        _, faces = yunet_sensitive.detect(bgr)
+        if faces is not None and len(faces) > 0:
+            if any(float(face[-1]) >= 0.58 for face in faces):
+                return True
+
+    # 2. Haar frontal alt2 & side-profile cascades (normal + horizontally mirrored)
+    gray = cv2.equalizeHist(cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY))
+    if not alt2_cascade.empty():
+        alt_hits = alt2_cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24)
+        )
+        if len(alt_hits) > 0:
+            return True
+
+    if not profile_cascade.empty():
+        prof_hits = profile_cascade.detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24)
+        )
+        if len(prof_hits) > 0:
+            return True
+        prof_flip = profile_cascade.detectMultiScale(
+            cv2.flip(gray, 1), scaleFactor=1.1, minNeighbors=4, minSize=(24, 24)
+        )
+        if len(prof_flip) > 0:
+            return True
+
+    # 3. HOG full-body / torso pedestrian detector
+    if ww >= 64 and wh >= 128:
+        _, weights = hog.detectMultiScale(
+            bgr, winStride=(8, 8), padding=(8, 8), scale=1.05
+        )
+        if weights is not None and len(weights) > 0:
+            if any(float(weight) >= 0.55 for weight in np.ravel(weights)):
+                return True
+
+    return False
+
+
 def _extract_opencv_128d_embedding(face_rgb: np.ndarray) -> list[float]:
     """Fallback 128-d descriptor when neither dlib nor SFace ONNX models are available."""
     h, w = face_rgb.shape[:2]
@@ -168,7 +266,7 @@ def detect_faces_and_embeddings(
         for face in faces:
             x, y, w, h = [int(v) for v in face[:4]]
             score = float(face[-1])
-            if score < 0.78 or w < 30 or h < 30:
+            if score < 0.72 or w < 20 or h < 20:
                 continue
 
             aligned = sface.alignCrop(bgr, face)
@@ -245,7 +343,8 @@ def save_media_array(image_rgb: np.ndarray, folder_id: str, filename: str) -> st
     return save_media_bytes(buf.getvalue(), folder_id, base_name)
 
 
-def build_embedding_docs_from_bytes(
+def _embedding_docs_from_rgb(
+    image_rgb: np.ndarray,
     image_bytes: bytes,
     folder_id: str,
     image_url: str,
@@ -259,11 +358,7 @@ def build_embedding_docs_from_bytes(
     save_local_copy: bool = False,
     event_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """
-    Synchronous CPU-bound helper: decode image bytes, detect faces, and return
-    database embedding documents ready for batch insert.
-    """
-    image_rgb = validate_and_load_image(image_bytes)
+    """Build database face-embedding documents from an already decoded RGB image array."""
     thumb_size = (96, 96) if source_type == "google_drive" else (150, 150)
     detected = detect_faces_and_embeddings(image_rgb, thumb_size=thumb_size)
     if not detected:
@@ -307,6 +402,77 @@ def build_embedding_docs_from_bytes(
             }
         )
     return docs
+
+
+def build_embedding_docs_from_bytes(
+    image_bytes: bytes,
+    folder_id: str,
+    image_url: str,
+    image_filename: str,
+    source_type: str = "google_drive",
+    label: Optional[str] = None,
+    drive_folder_name: Optional[str] = None,
+    drive_folder_url: Optional[str] = None,
+    drive_file_id: Optional[str] = None,
+    preview_lh3_url: Optional[str] = None,
+    save_local_copy: bool = False,
+    event_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Synchronous CPU-bound helper: decode image bytes, detect faces, and return
+    database embedding documents ready for batch insert.
+    """
+    image_rgb = validate_and_load_image(image_bytes)
+    return _embedding_docs_from_rgb(
+        image_rgb=image_rgb,
+        image_bytes=image_bytes,
+        folder_id=folder_id,
+        image_url=image_url,
+        image_filename=image_filename,
+        source_type=source_type,
+        label=label,
+        drive_folder_name=drive_folder_name,
+        drive_folder_url=drive_folder_url,
+        drive_file_id=drive_file_id,
+        preview_lh3_url=preview_lh3_url,
+        save_local_copy=save_local_copy,
+        event_id=event_id,
+    )
+
+
+def inspect_drive_image_bytes(
+    image_bytes: bytes,
+    folder_id: str,
+    image_url: str,
+    image_filename: str,
+    drive_folder_name: Optional[str] = None,
+    drive_folder_url: Optional[str] = None,
+    drive_file_id: Optional[str] = None,
+    preview_lh3_url: Optional[str] = None,
+    event_id: Optional[str] = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Decode Drive image once: return (face_docs, is_pure_decor).
+    `is_pure_decor` is True only when 0 indexed faces AND no human presence was detected.
+    """
+    image_rgb = validate_and_load_image(image_bytes)
+    docs = _embedding_docs_from_rgb(
+        image_rgb=image_rgb,
+        image_bytes=image_bytes,
+        folder_id=folder_id,
+        image_url=image_url,
+        image_filename=image_filename,
+        source_type="google_drive",
+        drive_folder_name=drive_folder_name,
+        drive_folder_url=drive_folder_url,
+        drive_file_id=drive_file_id,
+        preview_lh3_url=preview_lh3_url,
+        save_local_copy=False,
+        event_id=event_id,
+    )
+    if docs:
+        return docs, False
+    return [], not has_human_presence(image_rgb)
 
 
 class FaceMatcher:
@@ -575,7 +741,7 @@ class FaceMatcher:
 
         if current_engine == "sface" and scoped_unit is not None:
             cos_sims = np.max(scoped_unit @ live_unit.T, axis=1)
-            # High-precision SFace cutoff: cos >= 0.54 maps strictly to 90% - 100%
+            # High-precision SFace curve: cos >= 0.54 -> 90%-100%, cos >= 0.4805 -> 80%+
             similarities = np.where(
                 cos_sims >= 0.54,
                 0.90 + (cos_sims - 0.54) * (0.10 / 0.24),

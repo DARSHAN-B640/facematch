@@ -43,7 +43,7 @@ class Settings:
                 self.google_client_id and self.google_client_secret
             )
 
-        self.face_match_threshold: float = float(os.getenv("FACE_MATCH_THRESHOLD", "0.9"))
+        self.face_match_threshold: float = float(os.getenv("FACE_MATCH_THRESHOLD", "0.75"))
         self.max_images_per_folder: int = int(os.getenv("MAX_IMAGES_PER_FOLDER", "10000"))
         self.shape_predictor_path: str = os.getenv(
             "SHAPE_PREDICTOR_PATH",
